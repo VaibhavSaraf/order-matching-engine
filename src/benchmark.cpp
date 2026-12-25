@@ -79,7 +79,39 @@ static void BM_OrderBookCancelAndAdd(benchmark::State& state) {
 }
 BENCHMARK(BM_OrderBookCancelAndAdd);
 
-// Test 5: Passing orders from one thread to another
+// Test 5: The best order goes away and the next price is far away
+// One iteration is two orders and two cancels at opposite ends of the price range.
+static void BM_OrderBookEmptyPriceRange(benchmark::State& state) {
+    exchange::OrderBook book;
+    uint64_t id = 1;
+    
+    for (auto _ : state) {
+        book.add_order({id, 1, 10, exchange::Side::Sell});
+        book.cancel_order(id++);
+        book.add_order({id, exchange::MAX_PRICE_TICKS - 1, 10, exchange::Side::Buy});
+        book.cancel_order(id++);
+    }
+}
+BENCHMARK(BM_OrderBookEmptyPriceRange);
+
+// Test 6: One order that trades with 100 orders at 100 prices
+static void BM_OrderBookSweep(benchmark::State& state) {
+    constexpr uint64_t ORDER_COUNT = 100;
+    exchange::OrderBook book;
+    uint64_t id = 1;
+    
+    // Includes adding the 100 orders
+    for (auto _ : state) {
+        for (uint64_t i = 0; i < ORDER_COUNT; ++i) {
+            book.add_order({id++, 50000 + i, 10, exchange::Side::Sell});
+        }
+        auto trades = book.add_order({id++, 50000 + ORDER_COUNT, 10 * ORDER_COUNT, exchange::Side::Buy});
+        benchmark::DoNotOptimize(trades.data());
+    }
+}
+BENCHMARK(BM_OrderBookSweep);
+
+// Test 7: Passing orders from one thread to another
 static void BM_RingBufferTwoThreads(benchmark::State& state) {
     constexpr uint64_t ORDER_COUNT = 1000000;
     

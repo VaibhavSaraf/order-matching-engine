@@ -2,6 +2,7 @@
 #include "types.h"
 #include "OrderBook.h"
 #include "OrderIndex.h"
+#include "PriceBitmap.h"
 #include "RingBuffer.h"
 #include "TCPServer.h"
 #include <algorithm>
@@ -11,10 +12,29 @@
 #include <future>
 #include <iostream>
 #include <map>
+#include <new>
 #include <random>
+#include <set>
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+// Counts the heap allocations of this thread, for the tests that forbid them.
+// All forms of new and delete that are used must be replaced together, so that they fit
+// each other. If GCC inlined only one of them, it would warn that they do not.
+static thread_local size_t allocation_count = 0;
+
+[[gnu::noinline]] void* operator new(size_t size, const std::nothrow_t&) noexcept {
+    ++allocation_count;
+    return std::malloc(size);
+}
+[[gnu::noinline]] void* operator new(size_t size) {
+    if (void* memory = operator new(size, std::nothrow)) return memory;
+    throw std::bad_alloc();
+}
+[[gnu::noinline]] void operator delete(void* memory) noexcept { std::free(memory); }
+[[gnu::noinline]] void operator delete(void* memory, size_t) noexcept { std::free(memory); }
+[[gnu::noinline]] void operator delete(void* memory, const std::nothrow_t&) noexcept { std::free(memory); }
 
 // Test 1: Verify a partial fill works correctly
 TEST(OrderBookTest, PartialFillExecution) {
@@ -322,6 +342,88 @@ TEST(OrderIndexTest, MatchesUnorderedMap) {
         }
         for (const auto& [id, pool_idx] : expected) {
             EXPECT_EQ(index.find(id), pool_idx);
+        }
+    }
+}
+
+// Test 16: No Heap Allocations After Startup
+TEST(OrderBookTest, NoHeapAllocations) {
+    exchange::OrderBook book;
+    const size_t count_before = allocation_count;
+    
+    for (uint64_t id = 1; id <= 1000; ++id) {
+        book.add_order({id, 50000 + id, 10, exchange::Side::Sell});
+    }
+    const bool canceled = book.cancel_order(500);
+    const size_t trade_count = book.add_order({1001, 60000, 20000, exchange::Side::Buy}).size();
+    
+    EXPECT_EQ(allocation_count, count_before);
+    EXPECT_TRUE(canceled);
+    EXPECT_EQ(trade_count, 999);
+}
+
+// Test 17: Lowest and Highest Price
+TEST(OrderBookTest, PricesAtBothEnds) {
+    exchange::OrderBook book;
+    const uint64_t max_price = exchange::MAX_PRICE_TICKS - 1;
+    
+    book.add_order({1, 0, 10, exchange::Side::Buy});
+    auto trades = book.add_order({2, 0, 10, exchange::Side::Sell});
+    ASSERT_EQ(trades.size(), 1);
+    EXPECT_EQ(trades[0].price, 0);
+    
+    book.add_order({3, max_price, 10, exchange::Side::Sell});
+    trades = book.add_order({4, max_price, 10, exchange::Side::Buy});
+    ASSERT_EQ(trades.size(), 1);
+    EXPECT_EQ(trades[0].price, max_price);
+}
+
+// Test 18: One Order Trades With a Full Book
+// This is the most trades that one order can cause.
+TEST(OrderBookTest, SweepFullBook) {
+    exchange::OrderBook book;
+    for (uint64_t id = 1; id <= exchange::MAX_LIVE_ORDERS; ++id) {
+        book.add_order({id, id % exchange::MAX_PRICE_TICKS, 1, exchange::Side::Sell});
+    }
+    const size_t count_before = allocation_count;
+    const auto trades = book.add_order({exchange::MAX_LIVE_ORDERS + 1, exchange::MAX_PRICE_TICKS - 1,
+                                        exchange::MAX_LIVE_ORDERS, exchange::Side::Buy});
+    
+    EXPECT_EQ(allocation_count, count_before);
+    ASSERT_EQ(trades.size(), exchange::MAX_LIVE_ORDERS);
+    EXPECT_TRUE(std::is_sorted(trades.begin(), trades.end(),
+        [](const auto& a, const auto& b) { return a.price < b.price; }));
+}
+
+// Test 19: Price Bitmap Against std::set
+TEST(PriceBitmapTest, MatchesSet) {
+    constexpr size_t PRICE_COUNT = 100000;
+    exchange::PriceBitmap<PRICE_COUNT> bitmap;
+    std::set<size_t> expected;
+    std::mt19937_64 gen(42);
+    
+    for (int step = 0; step < 200000; ++step) {
+        // Between 0 and about 50 prices are in use, spread over the whole range or close together
+        const size_t price = step % 2000 < 1000 ? gen() % 100 * 1010 : 65500 + gen() % 100;
+        if (expected.count(price) != 0) {
+            bitmap.clear(price);
+            expected.erase(price);
+        } else {
+            bitmap.set(price);
+            expected.insert(price);
+        }
+        
+        // Empty the bitmap from time to time
+        while (step % 1000 == 999 && !expected.empty()) {
+            ASSERT_EQ(bitmap.lowest(), *expected.begin());
+            bitmap.clear(*expected.begin());
+            expected.erase(expected.begin());
+        }
+        
+        ASSERT_EQ(bitmap.empty(), expected.empty());
+        if (!expected.empty()) {
+            ASSERT_EQ(bitmap.lowest(), *expected.begin());
+            ASSERT_EQ(bitmap.highest(), *expected.rbegin());
         }
     }
 }

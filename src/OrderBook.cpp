@@ -35,9 +35,12 @@ namespace exchange {
         }
     }
 
-    bool OrderBook::rest_order(OrderQueue& queue, const Order& order) {
+    bool OrderBook::rest_order(BookSide& side, const Order& order) {
         uint32_t new_idx = order_pool.allocate();
         if (new_idx == NULL_IDX) return false;
+
+        OrderQueue& queue = side.queues[order.price];
+        if (queue.empty()) side.used_prices.set(order.price);
 
         order_pool.get(new_idx) = order; // Copy incoming data into the pool
         push_back(queue, new_idx);
@@ -45,9 +48,14 @@ namespace exchange {
         return true;
     }
 
-    void OrderBook::remove_order(OrderQueue& queue, uint32_t order_idx) {
+    void OrderBook::remove_order(BookSide& side, uint32_t order_idx) {
+        const Order& order = order_pool.get(order_idx);
+        OrderQueue& queue = side.queues[order.price];
+
         unlink(queue, order_idx);
-        order_index.erase(order_pool.get(order_idx).id);
+        if (queue.empty()) side.used_prices.clear(order.price);
+
+        order_index.erase(order.id);
         order_pool.deallocate(order_idx); // Return index to the pool
     }
 
@@ -55,83 +63,45 @@ namespace exchange {
         uint32_t order_idx = order_index.find(order_id);
         if (order_idx == NULL_IDX) return false;
 
-        // If the level is empty now, the best price is corrected by the next order that
-        // tries to match, as after a fill
-        const Order& order = order_pool.get(order_idx);
-        remove_order(order.side == Side::Buy ? bids[order.price] : asks[order.price], order_idx);
+        remove_order(order_pool.get(order_idx).side == Side::Buy ? bids : asks, order_idx);
         return true;
     }
 
-    std::vector<Execution> OrderBook::add_order(Order incoming_order) {
-        std::vector<Execution> executions;
+    std::span<const Execution> OrderBook::add_order(Order incoming_order) {
+        executions.clear();
 
-        if (incoming_order.price >= MAX_PRICE_TICKS) return executions; 
+        if (incoming_order.price >= MAX_PRICE_TICKS) return executions;
 
         // A second resting order with the same ID could not be canceled anymore
         if (order_index.find(incoming_order.id) != NULL_IDX) return executions;
 
-        if (incoming_order.side == Side::Buy) {
-            
-            while (incoming_order.quantity > 0 && best_ask_price <= incoming_order.price) {
-                if (best_ask_price >= MAX_PRICE_TICKS) break;
-                
-                OrderQueue& ask_queue = asks[best_ask_price];
-                
-                if (ask_queue.empty()) {
-                    best_ask_price++;
-                    continue;
-                }
+        const bool is_buy = incoming_order.side == Side::Buy;
+        BookSide& own_side = is_buy ? bids : asks;
+        BookSide& other_side = is_buy ? asks : bids;
 
-                // Retrieve the resting order data using the pool and the head index
-                uint32_t resting_idx = ask_queue.head;
-                Order& resting_ask = order_pool.get(resting_idx);
-                
-                uint32_t fill_qty = std::min(incoming_order.quantity, resting_ask.quantity);
-                
-                incoming_order.quantity -= fill_qty;
-                resting_ask.quantity -= fill_qty;
+        while (incoming_order.quantity > 0 && !other_side.used_prices.empty()) {
+            const uint64_t best_price = is_buy ? other_side.used_prices.lowest() : other_side.used_prices.highest();
+            if (is_buy ? best_price > incoming_order.price : best_price < incoming_order.price) break;
 
-                executions.push_back({resting_ask.id, incoming_order.id, fill_qty, best_ask_price});
+            // Retrieve the oldest resting order at this price using the pool and the head index
+            uint32_t resting_idx = other_side.queues[best_price].head;
+            Order& resting_order = order_pool.get(resting_idx);
 
-                if (resting_ask.quantity == 0) {
-                    remove_order(ask_queue, resting_idx);
-                }
+            uint32_t fill_qty = std::min(incoming_order.quantity, resting_order.quantity);
+
+            incoming_order.quantity -= fill_qty;
+            resting_order.quantity -= fill_qty;
+
+            executions.push_back({resting_order.id, incoming_order.id, fill_qty, best_price});
+
+            if (resting_order.quantity == 0) {
+                remove_order(other_side, resting_idx);
             }
-            
-            if (incoming_order.quantity > 0 && rest_order(bids[incoming_order.price], incoming_order)) {
-                best_bid_price = std::max(best_bid_price, incoming_order.price);
-            }
+        }
 
-        } else {
-            
-            while (incoming_order.quantity > 0 && best_bid_price >= incoming_order.price) {
-                if (best_bid_price == 0) break;
-                
-                OrderQueue& bid_queue = bids[best_bid_price];
-                
-                if (bid_queue.empty()) {
-                    best_bid_price--;
-                    continue;
-                }
-
-                uint32_t resting_idx = bid_queue.head;
-                Order& resting_bid = order_pool.get(resting_idx);
-                
-                uint32_t fill_qty = std::min(incoming_order.quantity, resting_bid.quantity);
-                
-                incoming_order.quantity -= fill_qty;
-                resting_bid.quantity -= fill_qty;
-
-                executions.push_back({resting_bid.id, incoming_order.id, fill_qty, best_bid_price});
-
-                if (resting_bid.quantity == 0) {
-                    remove_order(bid_queue, resting_idx);
-                }
-            }
-            
-            if (incoming_order.quantity > 0 && rest_order(asks[incoming_order.price], incoming_order)) {
-                best_ask_price = std::min(best_ask_price, incoming_order.price);
-            }
+        // If the pool is full, the rest of the order is dropped
+        if (incoming_order.quantity > 0) {
+            rest_order(own_side, incoming_order);
         }
 
         return executions;

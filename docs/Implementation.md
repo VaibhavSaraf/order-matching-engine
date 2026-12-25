@@ -60,19 +60,34 @@ classDiagram
         +void erase(uint64_t order_id)
     }
 
+    class BookSide {
+        +vector~OrderQueue~ queues
+        +PriceBitmap used_prices
+    }
+
+    class PriceBitmap~PRICE_COUNT~ {
+        -array prices
+        -array groups
+        -uint64_t top
+        +bool empty()
+        +void set(size_t price)
+        +void clear(size_t price)
+        +size_t lowest()
+        +size_t highest()
+    }
+
     class OrderBook {
         -MemoryPool~Order~ order_pool
         -OrderIndex order_index
-        -vector~OrderQueue~ bids
-        -vector~OrderQueue~ asks
-        -uint64_t best_bid_price
-        -uint64_t best_ask_price
+        -BookSide bids
+        -BookSide asks
+        -vector~Execution~ executions
         -void push_back(OrderQueue&, uint32_t)
         -void unlink(OrderQueue&, uint32_t)
-        -bool rest_order(OrderQueue&, const Order&)
-        -void remove_order(OrderQueue&, uint32_t)
+        -bool rest_order(BookSide&, const Order&)
+        -void remove_order(BookSide&, uint32_t)
         +OrderBook()
-        +vector~Execution~ add_order(Order)
+        +span~const Execution~ add_order(Order)
         +bool cancel_order(uint64_t order_id)
         +void print_book()
     }
@@ -101,7 +116,9 @@ classDiagram
     Order --> Action : uses
     OrderBook --> OrderIndex : owns
     OrderBook --> MemoryPool : owns
-    OrderBook --> OrderQueue : owns vectors of
+    OrderBook --> BookSide : owns two
+    BookSide --> OrderQueue : owns a vector of
+    BookSide --> PriceBitmap : owns
     MemoryPool --> Order : stores
     OrderBook --> Execution : produces
     TCPServer --> RingBuffer : writes to
@@ -157,8 +174,8 @@ This is the main component. It has:
 
 - A `MemoryPool<Order>` for storing all live orders
 - An `OrderIndex` that finds an order in the pool by its ID
-- Two arrays of `OrderQueue` — `bids[100000]` and `asks[100000]` — indexed directly by price tick
-- `best_bid_price` and `best_ask_price` trackers so we don't have to scan the arrays
+- Two `BookSide`s, `bids` and `asks`. Each has 100,000 `OrderQueue`s, indexed directly by price tick, and a `PriceBitmap` of the prices that have orders
+- A buffer for the trades of the last order
 
 The constants are `MAX_PRICE_TICKS = 100000` and `MAX_LIVE_ORDERS = 1000000`.
 
@@ -172,36 +189,52 @@ This is where everything happens. The method takes an incoming order and does tw
 For a buy order, the matching loop looks like this:
 
 ```
-while order still has quantity AND best_ask_price <= order.price:
-    grab the head of asks[best_ask_price]
+while order still has quantity AND asks is not empty:
+    best_price = lowest price in asks.used_prices
+    if best_price > order.price: stop
+    grab the head of the queue at best_price
     fill_qty = min(incoming.quantity, resting.quantity)
     subtract fill_qty from both
     record the execution
     if resting order is fully filled:
         remove it from the queue and the index, return memory to pool
-    if price level is now empty:
-        increment best_ask_price
+        if the queue is empty now: clear the price in asks.used_prices
 ```
 
-For sells it's the mirror image (checking against bids, decrementing best_bid_price).
+For sells it's the mirror image (checking against the highest price in bids).
 
 If there's leftover quantity, the order gets a slot from the pool and is pushed onto the appropriate queue at its price level. Its ID goes into the `OrderIndex`.
 
-The trades are returned in a `std::vector`. It allocates memory only when there is a trade: once for one trade, and 4 times for a sweep of 5 orders, because the vector grows.
+The trades go into a buffer that is allocated at startup, and `add_order` returns a `std::span` of it. The span is valid until the next call of `add_order`, so copy the trades if you need them longer. An order trades at most once with each resting order, so a buffer for 1M trades (32 MB) is always large enough.
 
 ### `cancel_order()`
 
 1. Look up the ID in the `OrderIndex`. If it is not there, return false.
 2. Take the order out of the queue of its price level. `prev` and `next` make this possible without walking through the queue.
-3. Remove the ID from the index and give the slot back to the pool.
+3. If the queue is empty now, clear the price in the bitmap.
+4. Remove the ID from the index and give the slot back to the pool.
 
 `add_order` ignores an order whose ID is already in the book. Otherwise two resting orders would share an ID, and only one of them could be canceled.
-
-If the best order is canceled, `best_bid_price` or `best_ask_price` can point to an empty level. Results stay correct, because the matching loop skips empty levels. The skipping takes time if the next order is far away: about 150 µs for the whole price range. The same happens after a fill.
 
 ### `push_back()` and `unlink()`
 
 These are the linked list operations. `push_back` appends an order index to the tail of a queue. `unlink` takes an order out, wherever it is in the queue. Both update the next/prev indices and handle the empty-queue edge case. Filled and canceled orders both leave the book through `remove_order`.
+
+---
+
+## Price bitmap (`PriceBitmap.h`)
+
+Finds the lowest or highest price that has orders. It has three layers:
+
+| Layer | One bit says | Size |
+|---|---|---|
+| `prices` | this price has orders | 1,563 words |
+| `groups` | this word of `prices` is not zero | 25 words |
+| `top` | this word of `groups` is not zero | 1 word |
+
+A search starts at `top` and finds one bit per layer with a single CPU instruction, so it takes three steps for any distance.
+
+Before, the engine stored the best price and moved it one price at a time. If the next order was at the other end of the price range, that took about 150 µs. The book does not store the best price anymore. Storing it next to the bitmap was tested too: it made a match less than 1 ns faster, and it is one more value that has to stay correct.
 
 ---
 
@@ -293,37 +326,21 @@ flowchart TD
     B -->|No| C["Reject, return empty"]
     B -->|Yes| D{"Buy or Sell?"}
 
-    D -->|Buy| E{"best_ask <= order.price<br/>AND qty > 0?"}
-    E -->|Yes| G["Get head of asks at best_ask"]
+    D -->|"Buy: trade with asks"| E{"qty > 0, and lowest ask<br/><= order.price?"}
+    D -->|"Sell: trade with bids"| F{"qty > 0, and highest bid<br/>>= order.price?"}
+    E -->|Yes| G["Get head of the queue<br/>at the best price"]
+    F -->|Yes| G
     G --> H["fill = min of both quantities"]
     H --> I["Record Execution"]
     I --> J{"Resting fully filled?"}
-    J -->|Yes| K["remove_order"]
-    J -->|No| E
-    K --> M{"Price level empty?"}
-    M -->|Yes| N["best_ask++"]
-    M -->|No| E
-    N --> E
+    J -->|Yes| K["remove_order, clears the price<br/>if its queue is empty"]
+    J -->|"No, so qty is 0"| O
+    K -->|"next best price"| D
     E -->|No| O{"Leftover qty > 0?"}
-    O -->|Yes| P["Allocate from pool, insert into bids"]
+    F -->|No| O
+    O -->|Yes| P["rest_order in the pool, the index<br/>and the queue of its price"]
     O -->|No| S["Return executions"]
     P --> S
-
-    D -->|Sell| F{"best_bid >= order.price<br/>AND qty > 0?"}
-    F -->|Yes| G2["Get head of bids at best_bid"]
-    G2 --> H2["fill = min of both quantities"]
-    H2 --> I2["Record Execution"]
-    I2 --> J2{"Resting fully filled?"}
-    J2 -->|Yes| K2["remove_order"]
-    J2 -->|No| F
-    K2 --> M2{"Price level empty?"}
-    M2 -->|Yes| N2["best_bid--"]
-    M2 -->|No| F
-    N2 --> F
-    F -->|No| O2{"Leftover qty > 0?"}
-    O2 -->|Yes| P2["Allocate from pool, insert into asks"]
-    O2 -->|No| S2["Return executions"]
-    P2 --> S2
 ```
 
 ## System-level flow

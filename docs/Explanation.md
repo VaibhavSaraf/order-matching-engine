@@ -6,7 +6,7 @@ If you want the full technical breakdown, see [Implementation.md](Implementation
 
 A matching engine sits at the heart of every exchange. When someone wants to buy a stock, their order goes to the exchange. The engine checks if there's already a seller at a price the buyer is willing to pay. If so, they trade. If not, the buy order sits in the book waiting for a future seller.
 
-This project does exactly that — it maintains a book of resting orders (the "limit order book") and matches incoming orders against them. The twist is that it's built to do this as fast as possible, processing an order in about 15–30 nanoseconds.
+This project does exactly that — it maintains a book of resting orders (the "limit order book") and matches incoming orders against them. The twist is that it's built to do this as fast as possible, processing an order in about 15–20 nanoseconds.
 
 ## Walkthrough with an example
 
@@ -61,7 +61,9 @@ So instead, this engine uses:
 
 **Flat array for price levels.** `bids` and `asks` are just arrays of size 100,000, indexed by price. Looking up a price is `array[price]` — O(1), zero pointer chasing, stays in cache.
 
-**Object pool for orders.** All 1 million order slots are allocated at startup in one contiguous block. "Allocating" an order is popping an integer off a stack. "Freeing" is pushing it back. No heap involved. Only the list of trades that a match returns still uses the heap.
+**Bitmap for the best price.** When the best price has no orders left, the engine needs the next one, which can be thousands of prices away. A bitmap has one bit for each price that has orders. A second and a third layer say which parts of the layer below are empty. So the engine finds the next price in three steps and does not have to check every price.
+
+**Object pool for orders.** All 1 million order slots are allocated at startup in one contiguous block. "Allocating" an order is popping an integer off a stack. "Freeing" is pushing it back. No heap involved. The list of trades uses memory from startup too.
 
 **Intrusive linked lists for queues.** Each order stores its own `next` and `prev` indices (pointing into the pool, not heap pointers). So the queue at each price level is a linked list where all the nodes live in the same contiguous array — much better for the CPU cache.
 
@@ -84,7 +86,7 @@ The engine runs as a pipeline:
 With a release build and `-O3`:
 
 - Inserting a resting order takes ~**15 ns** (about 67M/sec)
-- Executing a trade takes ~**30 ns** (about 33M/sec)
-- Canceling an order and adding a new one takes ~**53 ns** together, with 1,000 open orders
+- Executing a trade takes ~**18 ns** (about 55M/sec)
+- Canceling an order and adding a new one takes ~**54 ns** together, with 1,000 open orders
 
 For context, light travels about 4.5 meters in 15 nanoseconds. These numbers are in the right ballpark for the kind of thing that runs inside real exchanges, although production systems have a lot more complexity (multiple order types, changing an order, risk checks, etc.).

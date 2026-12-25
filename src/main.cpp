@@ -43,7 +43,7 @@ int main() {
             }
             if (optional_order->action != exchange::Action::Add) continue;
             
-            std::vector<exchange::Execution> trades = book.add_order(optional_order.value());
+            const auto trades = book.add_order(optional_order.value());
             
             for (const auto& trade : trades) {
                 while(!execution_queue.push(trade));

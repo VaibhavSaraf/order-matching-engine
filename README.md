@@ -1,6 +1,6 @@
 # Order Matching Engine
 
-A limit order book and matching engine written in C++20. The goal was to build something that works like the core of a real exchange - price-time priority matching, order insertion and cancel without heap allocations, and lock-free communication between threads.
+A limit order book and matching engine written in C++20. The goal was to build something that works like the core of a real exchange - price-time priority matching, no heap allocations while it processes orders, and lock-free communication between threads.
 
 ## What it does
 
@@ -56,8 +56,8 @@ The main data structures were chosen to avoid the typical bottlenecks:
 - **Pre-allocated memory pool** instead of `new`/`delete` — all 1M order slots are allocated at startup, so inserting an order just pops an index off a stack
 - **Flat hash table** instead of `std::unordered_map` — finds an order by its ID for a cancel, without allocating memory per order
 - **Intrusive linked lists** instead of `std::deque` — the next/prev pointers live inside the Order struct itself, so the queue nodes are in the same contiguous memory block
-
-One heap allocation is left: `add_order` returns the trades in a `std::vector`, which allocates when an order matches.
+- **Bitmap of used prices** instead of a scan — finds the next best price in three steps, even if it is 100,000 prices away
+- **Trades in a buffer that is allocated at startup** — `add_order` returns a view of it, which is valid until the next call
 
 ### Benchmark results
 
@@ -66,16 +66,18 @@ Ran with [Google Benchmark](https://github.com/google/benchmark), release build,
 ```
 Benchmark (median of 3)        Time
 ----------------------------------------
-BM_OrderBookInsertion       15.4 ns
-BM_OrderBookMatching        30.0 ns
-BM_OrderBookCancelFullBook   183 ns  (random order out of 1M)
-BM_OrderBookCancelAndAdd    53.0 ns  (both together, 1,000 open orders)
+BM_OrderBookInsertion       15.7 ns
+BM_OrderBookMatching        18.3 ns
+BM_OrderBookCancelFullBook   188 ns  (random order out of 1M)
+BM_OrderBookCancelAndAdd    53.8 ns  (both together, 1,000 open orders)
+BM_OrderBookEmptyPriceRange 53.8 ns  (2 orders and 2 cancels at opposite prices)
+BM_OrderBookSweep           7.90 us  (add 100 orders, then trade with all of them)
 BM_RingBufferTwoThreads     11.1 ns  (per order)
 ```
 
 - **Insertion**: ~15 ns per order (~67M orders/sec)
-- **Matching**: ~30 ns per trade execution (~33M trades/sec)
-- **Cancel**: ~53 ns to cancel an order and add a new one. With 1M open orders, a cancel takes ~183 ns, because the order is usually not in the CPU cache
+- **Matching**: ~18 ns per trade execution (~55M trades/sec)
+- **Cancel**: ~53 ns to cancel an order and add a new one. With 1M open orders, a cancel takes ~188 ns, because the order is usually not in the CPU cache
 - **Ring buffer**: 8 to 14 ns to pass an order between two threads
 
 Test machine: 4 cores / 8 threads @ 4 GHz, 32 KiB L1d (x4), 256 KiB L2 (x4), 8 MiB L3.
@@ -118,7 +120,7 @@ Run tests:
 
 ## Tests
 
-Fifteen tests covering the main edge cases:
+Nineteen tests covering the main edge cases:
 
 | Test          | Checks                                                          |
 | ------------- | --------------------------------------------------------------- |
@@ -137,6 +139,10 @@ Fifteen tests covering the main edge cases:
 | Full pool     | A cancel makes room for a new order                             |
 | Random orders | 200K random adds and cancels give the same trades as a simple book |
 | Order index   | 100K random changes match `std::unordered_map`, with colliding IDs |
+| Allocations   | Adding, canceling and matching never use the heap               |
+| Price limits  | Orders at the lowest and highest price trade                    |
+| Full sweep    | One order trades with 1M resting orders, best price first       |
+| Price bitmap  | 200K random changes match `std::set`                            |
 
 ## Project layout
 
@@ -146,6 +152,7 @@ include/
   MemoryPool.h     – Object pool (template, pre-allocated)
   OrderQueue.h     – Head/tail struct for the intrusive linked list
   OrderIndex.h     – Hash table from order ID to pool index
+  PriceBitmap.h    – Finds the best price that has orders
   OrderBook.h      – The order book class
   RingBuffer.h     – Lock-free SPSC ring buffer (template)
   TCPServer.h      – TCP socket server
