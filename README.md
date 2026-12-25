@@ -17,6 +17,27 @@ TCP Gateway  ──→  Matching Engine  ──→  Market Data Output
 
 Threads pass data through lock-free SPSC ring buffers — no mutexes anywhere in the pipeline.
 
+## How an order flows
+
+The path of one order, from the client to a trade, a place in the book, or a drop:
+
+```mermaid
+flowchart TD
+    client([Client]) -->|"Order as raw bytes over TCP"| gateway["Gateway thread<br/>reads one Order"]
+    gateway -->|"wrong size"| badSize([Dropped])
+    gateway -->|"Order, through order_queue"| price{"Engine thread:<br/>price below<br/>MAX_PRICE_TICKS?"}
+    price -->|no| badPrice([Dropped])
+    price -->|yes| match["add_order matches at the<br/>best price, oldest first"]
+    match -->|"Executions, through execution_queue"| print["Market data thread<br/>prints each trade"]
+    match --> left{"quantity left?"}
+    left -->|no| filled([Filled])
+    left -->|yes| slot{"free slot in<br/>order_pool?"}
+    slot -->|yes| resting(["Rests in bids or asks<br/>until a later order matches"])
+    slot -->|no| poolFull([Remaining quantity dropped])
+```
+
+The client is never told about a drop. Executions are published after `add_order` returns. If a queue is full, the thread writing to it waits. For the steps inside `add_order`, see the [matching flowchart](docs/Implementation.md#order-matching-flowchart).
+
 ## How the matching works
 
 When an order comes in, the engine checks if it can trade against the opposite side of the book. A buy order at price 50 will match against any resting sell orders at 50 or below, starting from the cheapest (best) ask. If multiple orders sit at the same price, the oldest one gets filled first (FIFO).
