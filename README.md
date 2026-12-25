@@ -107,7 +107,7 @@ Run tests:
 
 ## Tests
 
-Five tests covering the main edge cases:
+Seven tests covering the main edge cases:
 
 | Test          | Checks                                                          |
 | ------------- | --------------------------------------------------------------- |
@@ -116,6 +116,8 @@ Five tests covering the main edge cases:
 | Zero quantity | Order with qty=0 doesn't crash anything                         |
 | Price bounds  | Price above 100K is rejected (would be an out-of-bounds access) |
 | Level sweep   | Big buy chews through multiple price levels correctly           |
+| Buffer limits | Ring buffer reports full and empty correctly after wrapping     |
+| Buffer order  | 200K items pass between two threads, none lost or reordered     |
 
 ## Project layout
 

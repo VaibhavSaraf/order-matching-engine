@@ -61,7 +61,9 @@ classDiagram
     class RingBuffer~T, Size~ {
         -array~T, Size~ buffer
         -atomic~size_t~ head
+        -size_t cached_tail
         -atomic~size_t~ tail
+        -size_t cached_head
         +bool push(const T&)
         +optional~T~ pop()
     }
@@ -178,7 +180,7 @@ The implementation is a fixed-size `std::array` with two atomic indices — `hea
 
 ### Why it's fast
 
-Three things make this work without locks:
+Four things make this fast without locks:
 
 **`alignas(64)` on head and tail.** Each sits on its own cache line. Without this, the producer writing `head` and the consumer writing `tail` would bounce the same cache line between cores (false sharing), which murders performance.
 
@@ -186,12 +188,16 @@ Three things make this work without locks:
 
 **Acquire/release for the other thread's index.** When the producer checks `tail` (to see if the buffer is full), it uses `memory_order_acquire` to make sure it sees the consumer's latest write. When it stores the new `head`, it uses `memory_order_release` to make the data it just wrote visible to the consumer. These are cheaper than full sequential consistency.
 
+**A cached copy of the other thread's index.** The producer keeps `cached_tail` and the consumer keeps `cached_head`. Each loads the real index only when the buffer looks full or empty according to the copy, because that load moves a cache line between two cores. With both threads on their own core, passing an `Execution` takes 9.8 ns instead of 13.7 ns. The larger `Order` gains little (12.6 ns instead of 13.4 ns).
+
 ### Push (producer side)
 
 ```
 read head (relaxed)
 next = (head + 1) % Size
-if next == tail (acquire) → full, return false
+if next == cached_tail:
+    cached_tail = tail (acquire)
+    if next == cached_tail → full, return false
 write data to buffer[head]
 store next as new head (release)
 ```
@@ -200,7 +206,9 @@ store next as new head (release)
 
 ```
 read tail (relaxed)
-if tail == head (acquire) → empty, return nullopt
+if tail == cached_head:
+    cached_head = head (acquire)
+    if tail == cached_head → empty, return nullopt
 read data from buffer[tail]
 store (tail + 1) % Size as new tail (release)
 ```

@@ -1,6 +1,8 @@
 #include <benchmark/benchmark.h>
 #include "types.h"
 #include "OrderBook.h"
+#include "RingBuffer.h"
+#include <thread>
 
 // Test 1: Simple resting order insertion
 static void BM_OrderBookInsertion(benchmark::State& state) {
@@ -30,5 +32,30 @@ static void BM_OrderBookMatching(benchmark::State& state) {
     }
 }
 BENCHMARK(BM_OrderBookMatching);
+
+// Test 3: Passing orders from one thread to another
+static void BM_RingBufferTwoThreads(benchmark::State& state) {
+    constexpr uint64_t ORDER_COUNT = 1000000;
+    
+    for (auto _ : state) {
+        exchange::RingBuffer<exchange::Order, 1024> queue;
+        std::thread producer([&queue]() {
+            for (uint64_t id = 0; id < ORDER_COUNT; ++id) {
+                while (!queue.push({id, 50000, 10, exchange::Side::Buy}));
+            }
+        });
+        for (uint64_t received = 0; received < ORDER_COUNT;) {
+            if (auto order = queue.pop()) {
+                benchmark::DoNotOptimize(*order);
+                ++received;
+            }
+        }
+        producer.join();
+    }
+    // Shown as time per order
+    state.counters["per_order"] = benchmark::Counter(static_cast<double>(ORDER_COUNT),
+        benchmark::Counter::kIsIterationInvariantRate | benchmark::Counter::kInvert);
+}
+BENCHMARK(BM_RingBufferTwoThreads)->UseRealTime()->Unit(benchmark::kMillisecond);
 
 BENCHMARK_MAIN();

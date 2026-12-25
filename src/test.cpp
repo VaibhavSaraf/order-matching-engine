@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include "types.h"
 #include "OrderBook.h"
+#include "RingBuffer.h"
+#include <thread>
 
 // Test 1: Verify a partial fill works correctly
 TEST(OrderBookTest, PartialFillExecution) {
@@ -68,4 +70,50 @@ TEST(OrderBookTest, PriceLevelExhaustion) {
     // Second trade exhausts the remainder at the worse price
     EXPECT_EQ(trades[1].price, 50100);
     EXPECT_EQ(trades[1].quantity, 5);
+}
+
+// Test 6: Ring Buffer Limits
+// One slot always stays free, so a buffer of size 4 holds 3 items.
+TEST(RingBufferTest, FullAndEmpty) {
+    exchange::RingBuffer<int, 4> queue;
+
+    // Several rounds, so that the indices wrap around
+    for (int round = 0; round < 5; ++round) {
+        EXPECT_FALSE(queue.pop().has_value());
+        EXPECT_TRUE(queue.push(1));
+        EXPECT_TRUE(queue.push(2));
+        EXPECT_TRUE(queue.push(3));
+        EXPECT_FALSE(queue.push(4));
+        EXPECT_EQ(queue.pop(), 1);
+        EXPECT_TRUE(queue.push(4));
+        EXPECT_EQ(queue.pop(), 2);
+        EXPECT_EQ(queue.pop(), 3);
+        EXPECT_EQ(queue.pop(), 4);
+    }
+}
+
+// Test 7: Ring Buffer Between Two Threads
+// The small buffer is often full and often empty. No item may be lost or reordered.
+TEST(RingBufferTest, KeepsOrderBetweenThreads) {
+    constexpr uint64_t COUNT = 200000;
+    exchange::RingBuffer<uint64_t, 16> queue;
+
+    std::thread producer([&queue]() {
+        for (uint64_t i = 0; i < COUNT; ++i) {
+            while (!queue.push(i)) std::this_thread::yield();
+        }
+    });
+
+    uint64_t wrong_count = 0;
+    for (uint64_t i = 0; i < COUNT; ++i) {
+        auto item = queue.pop();
+        while (!item) {
+            std::this_thread::yield();
+            item = queue.pop();
+        }
+        if (*item != i) ++wrong_count;
+    }
+    producer.join();
+
+    EXPECT_EQ(wrong_count, 0);
 }
