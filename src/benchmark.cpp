@@ -2,7 +2,11 @@
 #include "types.h"
 #include "OrderBook.h"
 #include "RingBuffer.h"
+#include <algorithm>
+#include <numeric>
+#include <random>
 #include <thread>
+#include <vector>
 
 // Test 1: Simple resting order insertion
 static void BM_OrderBookInsertion(benchmark::State& state) {
@@ -35,7 +39,47 @@ static void BM_OrderBookMatching(benchmark::State& state) {
 }
 BENCHMARK(BM_OrderBookMatching);
 
-// Test 3: Passing orders from one thread to another
+// Test 3: Canceling orders in random order, starting with a full book
+static void BM_OrderBookCancelFullBook(benchmark::State& state) {
+    exchange::OrderBook book;
+    std::mt19937_64 gen(42);
+    std::vector<uint64_t> ids(exchange::MAX_LIVE_ORDERS);
+    std::iota(ids.begin(), ids.end(), 1);
+    for (uint64_t id : ids) {
+        book.add_order({id, 49000 + gen() % 1000, 10, exchange::Side::Buy});
+    }
+    std::shuffle(ids.begin(), ids.end(), gen);
+    
+    size_t next = 0;
+    for (auto _ : state) {
+        benchmark::DoNotOptimize(book.cancel_order(ids[next++]));
+    }
+}
+BENCHMARK(BM_OrderBookCancelFullBook)->Iterations(exchange::MAX_LIVE_ORDERS);
+
+// Test 4: Canceling a random order and adding a new one, with 1,000 open orders
+static void BM_OrderBookCancelAndAdd(benchmark::State& state) {
+    constexpr size_t OPEN_ORDERS = 1000;
+    exchange::OrderBook book;
+    std::mt19937_64 gen(42);
+    std::vector<uint64_t> open_ids(OPEN_ORDERS);
+    uint64_t next_id = 1;
+    for (uint64_t& id : open_ids) {
+        id = next_id++;
+        book.add_order({id, 49990 + gen() % 10, 10, exchange::Side::Buy});
+    }
+    
+    for (auto _ : state) {
+        const uint64_t random = gen();
+        uint64_t& id = open_ids[random % OPEN_ORDERS];
+        benchmark::DoNotOptimize(book.cancel_order(id));
+        id = next_id++;
+        book.add_order({id, 49990 + (random >> 32) % 10, 10, exchange::Side::Buy});
+    }
+}
+BENCHMARK(BM_OrderBookCancelAndAdd);
+
+// Test 5: Passing orders from one thread to another
 static void BM_RingBufferTwoThreads(benchmark::State& state) {
     constexpr uint64_t ORDER_COUNT = 1000000;
     

@@ -1,13 +1,20 @@
 #include <gtest/gtest.h>
 #include "types.h"
 #include "OrderBook.h"
+#include "OrderIndex.h"
 #include "RingBuffer.h"
 #include "TCPServer.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <deque>
 #include <future>
 #include <iostream>
+#include <map>
+#include <random>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 
 // Test 1: Verify a partial fill works correctly
 TEST(OrderBookTest, PartialFillExecution) {
@@ -142,5 +149,179 @@ TEST(TCPServerTest, StopEndsStart) {
             std::abort(); // The blocked thread cannot be joined
         }
         gateway.join();
+    }
+}
+
+// Test 9: Cancel Keeps the Order of the Others
+// Cancels the first, a middle and the last order of a price level.
+TEST(OrderBookTest, CancelKeepsQueueOrder) {
+    exchange::OrderBook book;
+    for (uint64_t id = 1; id <= 5; ++id) {
+        book.add_order({id, 50000, 10, exchange::Side::Sell});
+    }
+    EXPECT_TRUE(book.cancel_order(1));
+    EXPECT_TRUE(book.cancel_order(3));
+    EXPECT_TRUE(book.cancel_order(5));
+    book.add_order({6, 50000, 10, exchange::Side::Sell});
+
+    auto trades = book.add_order({7, 50000, 100, exchange::Side::Buy});
+
+    ASSERT_EQ(trades.size(), 3);
+    EXPECT_EQ(trades[0].maker_order_id, 2);
+    EXPECT_EQ(trades[1].maker_order_id, 4);
+    EXPECT_EQ(trades[2].maker_order_id, 6);
+}
+
+// Test 10: Orders That Cannot Be Canceled
+TEST(OrderBookTest, CancelOnlyRestingOrders) {
+    exchange::OrderBook book;
+    EXPECT_FALSE(book.cancel_order(1)); // Never existed
+
+    book.add_order({1, 50000, 10, exchange::Side::Buy});
+    EXPECT_TRUE(book.cancel_order(1));
+    EXPECT_FALSE(book.cancel_order(1)); // Canceled before
+
+    book.add_order({2, 50000, 10, exchange::Side::Buy});
+    book.add_order({3, 50000, 4, exchange::Side::Sell});
+    EXPECT_FALSE(book.cancel_order(3)); // Filled at once
+    book.add_order({4, 50000, 6, exchange::Side::Sell});
+    EXPECT_FALSE(book.cancel_order(2)); // Filled in two parts
+}
+
+// Test 11: Cancel a Partially Filled Order, and the Best Price Afterwards
+TEST(OrderBookTest, CancelRestOfBestOrder) {
+    exchange::OrderBook book;
+    book.add_order({1, 50000, 10, exchange::Side::Sell});
+    book.add_order({2, 50100, 10, exchange::Side::Sell});
+    book.add_order({3, 50000, 4, exchange::Side::Buy});
+    EXPECT_TRUE(book.cancel_order(1)); // 6 of 10 were left
+
+    auto trades = book.add_order({4, 50100, 10, exchange::Side::Buy});
+
+    ASSERT_EQ(trades.size(), 1);
+    EXPECT_EQ(trades[0].maker_order_id, 2);
+    EXPECT_EQ(trades[0].price, 50100);
+}
+
+// Test 12: Order IDs Are Unique While the Order Rests
+TEST(OrderBookTest, DuplicateId) {
+    exchange::OrderBook book;
+    book.add_order({1, 50000, 10, exchange::Side::Buy});
+    book.add_order({1, 49000, 10, exchange::Side::Buy});              // Ignored
+    EXPECT_TRUE(book.add_order({1, 50000, 5, exchange::Side::Sell}).empty()); // Ignored
+    EXPECT_TRUE(book.cancel_order(1));
+    EXPECT_FALSE(book.cancel_order(1));
+
+    // The ID is free again
+    book.add_order({1, 49000, 10, exchange::Side::Buy});
+    EXPECT_EQ(book.add_order({2, 49000, 10, exchange::Side::Sell}).size(), 1);
+}
+
+// Test 13: Cancel Frees the Memory Pool Slot
+TEST(OrderBookTest, CancelMakesRoomInFullPool) {
+    exchange::OrderBook book;
+    for (uint64_t id = 1; id <= exchange::MAX_LIVE_ORDERS; ++id) {
+        book.add_order({id, 50000, 1, exchange::Side::Buy});
+    }
+    const uint64_t new_id = exchange::MAX_LIVE_ORDERS + 1;
+    book.add_order({new_id, 50000, 1, exchange::Side::Buy}); // Dropped, the pool is full
+    EXPECT_FALSE(book.cancel_order(new_id));
+
+    EXPECT_TRUE(book.cancel_order(500));
+    book.add_order({new_id, 50000, 1, exchange::Side::Buy});
+    EXPECT_TRUE(book.cancel_order(new_id));
+}
+
+// Test 14: Random Orders Against a Simple Book
+// The simple book uses only standard containers and searches through them.
+TEST(OrderBookTest, RandomOrdersMatchSimpleBook) {
+    struct SimpleOrder { uint64_t id; uint32_t quantity; };
+    using Levels = std::map<uint64_t, std::deque<SimpleOrder>>;
+    Levels bids, asks;
+    
+    exchange::OrderBook book;
+    std::mt19937_64 gen(42);
+    
+    for (int step = 0; step < 200000; ++step) {
+        // Few IDs, so that duplicates and cancels of missing orders are common
+        const uint64_t id = gen() % 500 * 64;
+        auto find_order = [&](Levels& levels, bool erase) {
+            for (auto level = levels.begin(); level != levels.end(); ++level) {
+                auto& queue = level->second;
+                for (auto order = queue.begin(); order != queue.end(); ++order) {
+                    if (order->id != id) continue;
+                    if (erase) queue.erase(order);
+                    if (queue.empty()) levels.erase(level);
+                    return true;
+                }
+            }
+            return false;
+        };
+        
+        if (gen() % 2 == 0) {
+            const bool expected = find_order(bids, true) || find_order(asks, true);
+            ASSERT_EQ(book.cancel_order(id), expected) << "step " << step;
+            continue;
+        }
+        
+        const bool is_buy = gen() % 2 == 0;
+        const uint64_t price = 50000 + gen() % 40 - (is_buy ? 25 : 15);
+        uint32_t quantity = static_cast<uint32_t>(1 + gen() % 20);
+        const auto trades = book.add_order({id, price, quantity,
+                                            is_buy ? exchange::Side::Buy : exchange::Side::Sell});
+        
+        std::vector<exchange::Execution> expected;
+        if (!find_order(bids, false) && !find_order(asks, false)) {
+            Levels& other_side = is_buy ? asks : bids;
+            while (quantity > 0 && !other_side.empty()) {
+                auto level = is_buy ? other_side.begin() : std::prev(other_side.end());
+                if (is_buy ? level->first > price : level->first < price) break;
+                
+                SimpleOrder& maker = level->second.front();
+                const uint32_t fill = std::min(quantity, maker.quantity);
+                expected.push_back({maker.id, id, fill, level->first});
+                quantity -= fill;
+                maker.quantity -= fill;
+                if (maker.quantity == 0) level->second.pop_front();
+                if (level->second.empty()) other_side.erase(level);
+            }
+            if (quantity > 0) (is_buy ? bids : asks)[price].push_back({id, quantity});
+        }
+        
+        ASSERT_EQ(trades.size(), expected.size()) << "step " << step;
+        for (size_t i = 0; i < trades.size(); ++i) {
+            ASSERT_EQ(trades[i].maker_order_id, expected[i].maker_order_id) << "step " << step;
+            ASSERT_EQ(trades[i].taker_order_id, expected[i].taker_order_id) << "step " << step;
+            ASSERT_EQ(trades[i].quantity, expected[i].quantity) << "step " << step;
+            ASSERT_EQ(trades[i].price, expected[i].price) << "step " << step;
+        }
+    }
+}
+
+// Test 15: Order Index Under Collisions
+// A small table that is half full, with ID patterns that share slots.
+TEST(OrderIndexTest, MatchesUnorderedMap) {
+    for (uint64_t id_step : {uint64_t{1}, uint64_t{64}, uint64_t{1} << 40}) {
+        constexpr size_t MAX_ORDERS = 256;
+        exchange::OrderIndex index(MAX_ORDERS);
+        std::unordered_map<uint64_t, uint32_t> expected;
+        std::mt19937_64 gen(42);
+        
+        for (uint32_t step = 0; step < 100000; ++step) {
+            const uint64_t id = gen() % 400 * id_step;
+            const auto entry = expected.find(id);
+            ASSERT_EQ(index.find(id), entry == expected.end() ? exchange::NULL_IDX : entry->second);
+            
+            if (entry != expected.end()) {
+                index.erase(id);
+                expected.erase(entry);
+            } else if (expected.size() < MAX_ORDERS) {
+                index.insert(id, step);
+                expected[id] = step;
+            }
+        }
+        for (const auto& [id, pool_idx] : expected) {
+            EXPECT_EQ(index.find(id), pool_idx);
+        }
     }
 }

@@ -6,7 +6,7 @@ If you want the full technical breakdown, see [Implementation.md](Implementation
 
 A matching engine sits at the heart of every exchange. When someone wants to buy a stock, their order goes to the exchange. The engine checks if there's already a seller at a price the buyer is willing to pay. If so, they trade. If not, the buy order sits in the book waiting for a future seller.
 
-This project does exactly that — it maintains a book of resting orders (the "limit order book") and matches incoming orders against them. The twist is that it's built to do this as fast as possible, processing an order in about 15–27 nanoseconds.
+This project does exactly that — it maintains a book of resting orders (the "limit order book") and matches incoming orders against them. The twist is that it's built to do this as fast as possible, processing an order in about 15–30 nanoseconds.
 
 ## Walkthrough with an example
 
@@ -54,6 +54,8 @@ So instead, this engine uses:
 
 **Intrusive linked lists for queues.** Each order stores its own `next` and `prev` indices (pointing into the pool, not heap pointers). So the queue at each price level is a linked list where all the nodes live in the same contiguous array — much better for the CPU cache.
 
+**Hash table for order IDs.** To cancel an order, the engine has to find it by its ID. A hash table in one block of memory gives its place in the pool. The order then leaves its queue through its `next` and `prev` indices, without walking through the queue.
+
 **Lock-free ring buffers between threads.** Instead of a mutex-protected queue, the threads pass data through SPSC ring buffers using `std::atomic` with fine-grained memory ordering. The head and tail are on separate cache lines (`alignas(64)`) to avoid false sharing.
 
 ## The three threads
@@ -71,6 +73,7 @@ The engine runs as a pipeline:
 With a release build and `-O3`:
 
 - Inserting a resting order takes ~**15 ns** (about 67M/sec)
-- Executing a trade takes ~**27 ns** (about 37M/sec)
+- Executing a trade takes ~**30 ns** (about 33M/sec)
+- Canceling an order and adding a new one takes ~**53 ns** together, with 1,000 open orders
 
-For context, light travels about 4.5 meters in 15 nanoseconds. These numbers are in the right ballpark for the kind of thing that runs inside real exchanges, although production systems have a lot more complexity (multiple order types, cancel/replace, risk checks, etc.).
+For context, light travels about 4.5 meters in 15 nanoseconds. These numbers are in the right ballpark for the kind of thing that runs inside real exchanges, although production systems have a lot more complexity (multiple order types, changing an order, risk checks, etc.).

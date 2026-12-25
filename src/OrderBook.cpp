@@ -18,27 +18,57 @@ namespace exchange {
         queue.tail = order_idx;
     }
 
-    // Helper: Pops an order from the head of the intrusive list
-    uint32_t OrderBook::pop_front(OrderQueue& queue) {
-        if (queue.empty()) return NULL_IDX;
-        
-        uint32_t front_idx = queue.head;
-        Order& front_order = order_pool.get(front_idx);
-        
-        queue.head = front_order.next;
-        if (queue.head != NULL_IDX) {
-            order_pool.get(queue.head).prev = NULL_IDX;
+    // Helper: Takes an order out of the intrusive list, wherever it is
+    void OrderBook::unlink(OrderQueue& queue, uint32_t order_idx) {
+        const Order& order = order_pool.get(order_idx);
+
+        if (order.prev != NULL_IDX) {
+            order_pool.get(order.prev).next = order.next;
         } else {
-            queue.tail = NULL_IDX; // Queue is empty
+            queue.head = order.next;
         }
-        
-        return front_idx;
+
+        if (order.next != NULL_IDX) {
+            order_pool.get(order.next).prev = order.prev;
+        } else {
+            queue.tail = order.prev;
+        }
+    }
+
+    bool OrderBook::rest_order(OrderQueue& queue, const Order& order) {
+        uint32_t new_idx = order_pool.allocate();
+        if (new_idx == NULL_IDX) return false;
+
+        order_pool.get(new_idx) = order; // Copy incoming data into the pool
+        push_back(queue, new_idx);
+        order_index.insert(order.id, new_idx);
+        return true;
+    }
+
+    void OrderBook::remove_order(OrderQueue& queue, uint32_t order_idx) {
+        unlink(queue, order_idx);
+        order_index.erase(order_pool.get(order_idx).id);
+        order_pool.deallocate(order_idx); // Return index to the pool
+    }
+
+    bool OrderBook::cancel_order(uint64_t order_id) {
+        uint32_t order_idx = order_index.find(order_id);
+        if (order_idx == NULL_IDX) return false;
+
+        // If the level is empty now, the best price is corrected by the next order that
+        // tries to match, as after a fill
+        const Order& order = order_pool.get(order_idx);
+        remove_order(order.side == Side::Buy ? bids[order.price] : asks[order.price], order_idx);
+        return true;
     }
 
     std::vector<Execution> OrderBook::add_order(Order incoming_order) {
         std::vector<Execution> executions;
 
         if (incoming_order.price >= MAX_PRICE_TICKS) return executions; 
+
+        // A second resting order with the same ID could not be canceled anymore
+        if (order_index.find(incoming_order.id) != NULL_IDX) return executions;
 
         if (incoming_order.side == Side::Buy) {
             
@@ -64,20 +94,12 @@ namespace exchange {
                 executions.push_back({resting_ask.id, incoming_order.id, fill_qty, best_ask_price});
 
                 if (resting_ask.quantity == 0) {
-                    pop_front(ask_queue);
-                    order_pool.deallocate(resting_idx); // Return index to the pool
+                    remove_order(ask_queue, resting_idx);
                 }
             }
             
-            if (incoming_order.quantity > 0) {
-                uint32_t new_idx = order_pool.allocate();
-                if (new_idx != NULL_IDX) {
-                    order_pool.get(new_idx) = incoming_order; // Copy incoming data into the pool
-                    push_back(bids[incoming_order.price], new_idx);
-                    if (incoming_order.price > best_bid_price) {
-                        best_bid_price = incoming_order.price;
-                    }
-                }
+            if (incoming_order.quantity > 0 && rest_order(bids[incoming_order.price], incoming_order)) {
+                best_bid_price = std::max(best_bid_price, incoming_order.price);
             }
 
         } else {
@@ -103,20 +125,12 @@ namespace exchange {
                 executions.push_back({resting_bid.id, incoming_order.id, fill_qty, best_bid_price});
 
                 if (resting_bid.quantity == 0) {
-                    pop_front(bid_queue);
-                    order_pool.deallocate(resting_idx);
+                    remove_order(bid_queue, resting_idx);
                 }
             }
             
-            if (incoming_order.quantity > 0) {
-                uint32_t new_idx = order_pool.allocate();
-                if (new_idx != NULL_IDX) {
-                    order_pool.get(new_idx) = incoming_order;
-                    push_back(asks[incoming_order.price], new_idx);
-                    if (incoming_order.price < best_ask_price) {
-                        best_ask_price = incoming_order.price;
-                    }
-                }
+            if (incoming_order.quantity > 0 && rest_order(asks[incoming_order.price], incoming_order)) {
+                best_ask_price = std::min(best_ask_price, incoming_order.price);
             }
         }
 

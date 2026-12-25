@@ -34,13 +34,24 @@ void send_order(exchange::Order order) {
 
 int main() {
     std::cout << "Sending Order 1 (Resting Sell)..." << std::endl;
-    send_order({1, 50000, 10, exchange::Side::Sell, exchange::NULL_IDX, exchange::NULL_IDX});
+    send_order({1, 50000, 10, exchange::Side::Sell});
     
     // Slight delay to ensure order 1 processes first
     sleep(1); 
     
     std::cout << "Sending Order 2 (Aggressive Buy)..." << std::endl;
-    send_order({2, 50100, 5, exchange::Side::Buy, exchange::NULL_IDX, exchange::NULL_IDX});
+    send_order({2, 50100, 5, exchange::Side::Buy});
+    
+    sleep(1);
+    
+    std::cout << "Sending Cancel for Order 1 (5 of 10 are left)..." << std::endl;
+    send_order({1, 0, 0, exchange::Side::Sell, exchange::Action::Cancel});
+    
+    sleep(1);
+    
+    // Order 1 is gone, so this must not trade
+    std::cout << "Sending Order 3 (Aggressive Buy, no trade expected)..." << std::endl;
+    send_order({3, 50100, 5, exchange::Side::Buy});
 
     return 0;
 }

@@ -19,24 +19,26 @@ Threads pass data through lock-free SPSC ring buffers — no mutexes anywhere in
 
 ## How an order flows
 
-The path of one order, from the client to a trade, a place in the book, or a drop:
+The path of one order, from the client to a trade, a place in the book, a cancel, or a drop:
 
 ```mermaid
 flowchart TD
     client([Client]) -->|"Order as raw bytes over TCP"| gateway["Gateway thread<br/>reads one Order"]
     gateway -->|"wrong size"| badSize([Dropped])
-    gateway -->|"Order, through order_queue"| price{"Engine thread:<br/>price below<br/>MAX_PRICE_TICKS?"}
+    gateway -->|"Order, through order_queue"| action{"Engine thread:<br/>which action?"}
+    action -->|Cancel| cancel(["cancel_order removes the<br/>resting order, if there is one"])
+    action -->|Add| price{"price below MAX_PRICE_TICKS,<br/>and ID not in the book?"}
     price -->|no| badPrice([Dropped])
     price -->|yes| match["add_order matches at the<br/>best price, oldest first"]
     match -->|"Executions, through execution_queue"| print["Market data thread<br/>prints each trade"]
     match --> left{"quantity left?"}
     left -->|no| filled([Filled])
     left -->|yes| slot{"free slot in<br/>order_pool?"}
-    slot -->|yes| resting(["Rests in bids or asks<br/>until a later order matches"])
+    slot -->|yes| resting(["Rests in bids or asks<br/>until matched or canceled"])
     slot -->|no| poolFull([Remaining quantity dropped])
 ```
 
-The client is never told about a drop. Executions are published after `add_order` returns. If a queue is full, the thread writing to it waits. For the steps inside `add_order`, see the [matching flowchart](docs/Implementation.md#order-matching-flowchart).
+The client is never told about a drop, or whether a cancel found its order. Executions are published after `add_order` returns. If a queue is full, the thread writing to it waits. For the steps inside `add_order`, see the [matching flowchart](docs/Implementation.md#order-matching-flowchart).
 
 ## How the matching works
 
@@ -44,12 +46,15 @@ When an order comes in, the engine checks if it can trade against the opposite s
 
 Whatever quantity can't be matched gets inserted into the book as a resting order.
 
+A resting order can be canceled by its ID. An ID can be used again only after its order was filled or canceled.
+
 ## Performance
 
 The main data structures were chosen to avoid the typical bottlenecks:
 
 - **Array-indexed price levels** instead of `std::map` — looking up a price level is just `bids[price]`, O(1) instead of O(log n)
 - **Pre-allocated memory pool** instead of `new`/`delete` — all 1M order slots are allocated at startup, so inserting an order just pops an index off a stack
+- **Flat hash table** instead of `std::unordered_map` — finds an order by its ID for a cancel, without allocating memory per order
 - **Intrusive linked lists** instead of `std::deque` — the next/prev pointers live inside the Order struct itself, so the queue nodes are in the same contiguous memory block
 
 ### Benchmark results
@@ -57,16 +62,19 @@ The main data structures were chosen to avoid the typical bottlenecks:
 Ran with [Google Benchmark](https://github.com/google/benchmark), release build, `-O3`:
 
 ```
-Benchmark (median of 5)        Time
+Benchmark (median of 3)        Time
 ----------------------------------------
-BM_OrderBookInsertion       15.0 ns
-BM_OrderBookMatching        27.0 ns
-BM_RingBufferTwoThreads     14.1 ns  (per order)
+BM_OrderBookInsertion       15.4 ns
+BM_OrderBookMatching        30.0 ns
+BM_OrderBookCancelFullBook   183 ns  (random order out of 1M)
+BM_OrderBookCancelAndAdd    53.0 ns  (both together, 1,000 open orders)
+BM_RingBufferTwoThreads     11.1 ns  (per order)
 ```
 
 - **Insertion**: ~15 ns per order (~67M orders/sec)
-- **Matching**: ~27 ns per trade execution (~37M trades/sec)
-- **Ring buffer**: ~14 ns to pass an order between two threads
+- **Matching**: ~30 ns per trade execution (~33M trades/sec)
+- **Cancel**: ~53 ns to cancel an order and add a new one. With 1M open orders, a cancel takes ~183 ns, because the order is usually not in the CPU cache
+- **Ring buffer**: 8 to 14 ns to pass an order between two threads
 
 Test machine: 8 cores @ 4 GHz, 32 KiB L1d (x4), 256 KiB L2 (x4), 8 MiB L3.
 
@@ -108,7 +116,7 @@ Run tests:
 
 ## Tests
 
-Eight tests covering the main edge cases:
+Fifteen tests covering the main edge cases:
 
 | Test          | Checks                                                          |
 | ------------- | --------------------------------------------------------------- |
@@ -120,6 +128,13 @@ Eight tests covering the main edge cases:
 | Buffer limits | Ring buffer reports full and empty correctly after wrapping     |
 | Buffer order  | 200K items pass between two threads, none lost or reordered     |
 | Server stop   | `stop()` ends the accept loop, before, during or after `listen` |
+| Cancel queue  | Canceling the first, middle or last order keeps the others in order |
+| Cancel misses | Unknown, filled and already canceled orders return false        |
+| Cancel best   | The rest of the best order is canceled, next price trades       |
+| Duplicate ID  | An ID that is in the book is ignored, and free after a cancel   |
+| Full pool     | A cancel makes room for a new order                             |
+| Random orders | 200K random adds and cancels give the same trades as a simple book |
+| Order index   | 100K random changes match `std::unordered_map`, with colliding IDs |
 
 ## Project layout
 
@@ -128,13 +143,14 @@ include/
   types.h          – Order, Execution structs, Side enum
   MemoryPool.h     – Object pool (template, pre-allocated)
   OrderQueue.h     – Head/tail struct for the intrusive linked list
+  OrderIndex.h     – Hash table from order ID to pool index
   OrderBook.h      – The order book class
   RingBuffer.h     – Lock-free SPSC ring buffer (template)
   TCPServer.h      – TCP socket server
 
 src/
   main.cpp         – Spins up the three threads
-  OrderBook.cpp    – Matching + insertion logic
+  OrderBook.cpp    – Matching, insertion and cancel logic
   TCPServer.cpp    – Socket setup and accept loop
   client.cpp       – Simple TCP client for testing
   benchmark.cpp    – Google Benchmark harness

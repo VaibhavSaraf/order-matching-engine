@@ -14,11 +14,18 @@ classDiagram
         Sell
     }
 
+    class Action {
+        <<enumeration>>
+        Add
+        Cancel
+    }
+
     class Order {
         +uint64_t id
         +uint64_t price
         +uint32_t quantity
         +Side side
+        +Action action
         +uint32_t next
         +uint32_t prev
     }
@@ -45,16 +52,28 @@ classDiagram
         +bool empty()
     }
 
+    class OrderIndex {
+        -vector~Slot~ slots
+        +OrderIndex(size_t max_orders)
+        +uint32_t find(uint64_t order_id)
+        +void insert(uint64_t order_id, uint32_t pool_idx)
+        +void erase(uint64_t order_id)
+    }
+
     class OrderBook {
         -MemoryPool~Order~ order_pool
+        -OrderIndex order_index
         -vector~OrderQueue~ bids
         -vector~OrderQueue~ asks
         -uint64_t best_bid_price
         -uint64_t best_ask_price
         -void push_back(OrderQueue&, uint32_t)
-        -uint32_t pop_front(OrderQueue&)
+        -void unlink(OrderQueue&, uint32_t)
+        -bool rest_order(OrderQueue&, const Order&)
+        -void remove_order(OrderQueue&, uint32_t)
         +OrderBook()
         +vector~Execution~ add_order(Order)
+        +bool cancel_order(uint64_t order_id)
         +void print_book()
     }
 
@@ -79,6 +98,8 @@ classDiagram
     }
 
     Order --> Side : uses
+    Order --> Action : uses
+    OrderBook --> OrderIndex : owns
     OrderBook --> MemoryPool : owns
     OrderBook --> OrderQueue : owns vectors of
     MemoryPool --> Order : stores
@@ -93,9 +114,11 @@ classDiagram
 
 ## Types (`types.h`)
 
-Two core structs and an enum.
+Two core structs and two enums.
 
 **Order** has the usual fields — `id`, `price`, `quantity`, `side` — plus `next` and `prev`. Those last two are array indices (not heap pointers) that form the intrusive linked list. The sentinel value `NULL_IDX = ~0` (all bits set, so `4294967295`) is our "null pointer" equivalent.
+
+`action` says whether the engine should add or cancel. A cancel uses only the `id`. The field takes a byte that was padding before, so an `Order` still has 32 bytes. The client sends the raw struct, so rebuild it together with the engine.
 
 **Execution** is what the engine outputs when a trade happens. It records who was the maker (resting order), who was the taker (incoming order), how much traded, and at what price.
 
@@ -133,6 +156,7 @@ Price 50000 queue:
 This is the main component. It has:
 
 - A `MemoryPool<Order>` for storing all live orders
+- An `OrderIndex` that finds an order in the pool by its ID
 - Two arrays of `OrderQueue` — `bids[100000]` and `asks[100000]` — indexed directly by price tick
 - `best_bid_price` and `best_ask_price` trackers so we don't have to scan the arrays
 
@@ -163,9 +187,39 @@ For sells it's the mirror image (checking against bids, decrementing best_bid_pr
 
 If there's leftover quantity, the order gets a slot from the pool and is pushed onto the appropriate queue at its price level.
 
-### `push_back()` and `pop_front()`
+### `cancel_order()`
 
-These are the linked list operations. `push_back` appends an order index to the tail of a queue. `pop_front` removes the head. Both update the next/prev indices and handle the empty-queue edge case.
+1. Look up the ID in the `OrderIndex`. If it is not there, return false.
+2. Take the order out of the queue of its price level. `prev` and `next` make this possible without walking through the queue.
+3. Remove the ID from the index and give the slot back to the pool.
+
+`add_order` ignores an order whose ID is already in the book. Otherwise two resting orders would share an ID, and only one of them could be canceled.
+
+If the best order is canceled, `best_bid_price` or `best_ask_price` can point to an empty level. Results stay correct, because the matching loop skips empty levels. The skipping takes time if the next order is far away: about 150 µs for the whole price range. The same happens after a fill.
+
+### `push_back()` and `unlink()`
+
+These are the linked list operations. `push_back` appends an order index to the tail of a queue. `unlink` takes an order out, wherever it is in the queue. Both update the next/prev indices and handle the empty-queue edge case. Filled and canceled orders both leave the book through `remove_order`.
+
+---
+
+## Order index (`OrderIndex.h`)
+
+A hash table from order ID to pool index. It has 2,097,152 slots of 16 bytes (32 MB), all allocated at startup. With at most 1M orders, at least half of the slots are free.
+
+- **Collisions:** if a slot is taken, the search continues with the next one. `erase` moves later entries back, so that no search stops too early at a free slot.
+- **Neighbouring IDs stay together:** 64 consecutive IDs use 64 consecutive slots. New orders usually have consecutive IDs, so the next slot is often in the CPU cache already.
+
+Three tables were compared inside the order book, with consecutive IDs:
+
+| Table | Insert an order | Cancel a random order out of 1M |
+|---|---|---|
+| No table, before cancel existed | 15 ns | |
+| `std::unordered_map` | 60 ns | 320 ns |
+| `boost::unordered_flat_map` | 46 ns | 205 ns |
+| `OrderIndex` | 19 ns | 198 ns |
+
+With random IDs, `OrderIndex` loses this advantage: an insert takes 60 ns, and 44 ns with Boost.
 
 ---
 
@@ -233,7 +287,7 @@ What happens inside `add_order()`:
 
 ```mermaid
 flowchart TD
-    A["Incoming Order"] --> B{"price < MAX_PRICE_TICKS?"}
+    A["Incoming Order"] --> B{"price < MAX_PRICE_TICKS<br/>AND ID not in the book?"}
     B -->|No| C["Reject, return empty"]
     B -->|Yes| D{"Buy or Sell?"}
 
@@ -242,7 +296,7 @@ flowchart TD
     G --> H["fill = min of both quantities"]
     H --> I["Record Execution"]
     I --> J{"Resting fully filled?"}
-    J -->|Yes| K["Pop + deallocate"]
+    J -->|Yes| K["remove_order"]
     J -->|No| E
     K --> M{"Price level empty?"}
     M -->|Yes| N["best_ask++"]
@@ -258,7 +312,7 @@ flowchart TD
     G2 --> H2["fill = min of both quantities"]
     H2 --> I2["Record Execution"]
     I2 --> J2{"Resting fully filled?"}
-    J2 -->|Yes| K2["Pop + deallocate"]
+    J2 -->|Yes| K2["remove_order"]
     J2 -->|No| F
     K2 --> M2{"Price level empty?"}
     M2 -->|Yes| N2["best_bid--"]
@@ -284,7 +338,7 @@ flowchart LR
 
     subgraph Engine Thread
         B1["pop from ring buffer"] --> B2{"got order?"}
-        B2 -->|Yes| B3["add_order()"]
+        B2 -->|Yes| B3["add_order() or<br/>cancel_order()"]
         B2 -->|No| B1
         B3 --> B4["push executions to ring buffer"]
         B4 --> B1

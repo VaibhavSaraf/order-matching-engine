@@ -36,6 +36,13 @@ int main() {
         auto optional_order = order_queue.pop();
         
         if (optional_order.has_value()) {
+            // The action comes from the network, so it can have any value
+            if (optional_order->action == exchange::Action::Cancel) {
+                book.cancel_order(optional_order->id);
+                continue;
+            }
+            if (optional_order->action != exchange::Action::Add) continue;
+            
             std::vector<exchange::Execution> trades = book.add_order(optional_order.value());
             
             for (const auto& trade : trades) {
