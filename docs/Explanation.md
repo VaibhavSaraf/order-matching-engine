@@ -6,7 +6,7 @@ If you want the full technical breakdown, see [Implementation.md](Implementation
 
 A matching engine sits at the heart of every exchange. When someone wants to buy a stock, their order goes to the exchange. The engine checks if there's already a seller at a price the buyer is willing to pay. If so, they trade. If not, the buy order sits in the book waiting for a future seller.
 
-This project does exactly that — it maintains a book of resting orders (the "limit order book") and matches incoming orders against them. The twist is that it's built to do this as fast as possible, processing an order in about 9–28 nanoseconds.
+This project does exactly that — it maintains a book of resting orders (the "limit order book") and matches incoming orders against them. The twist is that it's built to do this as fast as possible, processing an order in about 15–27 nanoseconds.
 
 ## Walkthrough with an example
 
@@ -70,7 +70,7 @@ The engine runs as a pipeline:
 
 With a release build and `-O3`:
 
-- Inserting a resting order takes ~**8.9 ns** (about 112M/sec)
-- Executing a trade takes ~**28 ns** (about 35.7M/sec)
+- Inserting a resting order takes ~**15 ns** (about 67M/sec)
+- Executing a trade takes ~**27 ns** (about 37M/sec)
 
-For context, light travels about 2.7 meters in 8.9 nanoseconds. These numbers are in the right ballpark for the kind of thing that runs inside real exchanges, although production systems have a lot more complexity (multiple order types, cancel/replace, risk checks, etc.).
+For context, light travels about 4.5 meters in 15 nanoseconds. These numbers are in the right ballpark for the kind of thing that runs inside real exchanges, although production systems have a lot more complexity (multiple order types, cancel/replace, risk checks, etc.).

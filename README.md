@@ -57,15 +57,16 @@ The main data structures were chosen to avoid the typical bottlenecks:
 Ran with [Google Benchmark](https://github.com/google/benchmark), release build, `-O3`:
 
 ```
-----------------------------------------------------------------
-Benchmark                      Time             CPU   Iterations
-----------------------------------------------------------------
-BM_OrderBookInsertion       8.92 ns         8.92 ns     74485613
-BM_OrderBookMatching        28.0 ns         28.0 ns     26292592
+Benchmark (median of 5)        Time
+----------------------------------------
+BM_OrderBookInsertion       15.0 ns
+BM_OrderBookMatching        27.0 ns
+BM_RingBufferTwoThreads     14.1 ns  (per order)
 ```
 
-- **Insertion**: ~8.9 ns per order (~112M orders/sec)
-- **Matching**: ~28 ns per trade execution (~35.7M trades/sec)
+- **Insertion**: ~15 ns per order (~67M orders/sec)
+- **Matching**: ~27 ns per trade execution (~37M trades/sec)
+- **Ring buffer**: ~14 ns to pass an order between two threads
 
 Test machine: 8 cores @ 4 GHz, 32 KiB L1d (x4), 256 KiB L2 (x4), 8 MiB L3.
 

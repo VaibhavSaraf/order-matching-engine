@@ -13,7 +13,9 @@ static void BM_OrderBookInsertion(benchmark::State& state) {
         book.add_order({id++, 50000, 10, exchange::Side::Buy});
     }
 }
-BENCHMARK(BM_OrderBookInsertion);
+// One iteration per slot of the memory pool. With more, the pool would be full and the
+// benchmark would measure how fast orders are dropped.
+BENCHMARK(BM_OrderBookInsertion)->Iterations(exchange::MAX_LIVE_ORDERS);
 
 // Test 2: Aggressive orders triggering trade executions
 static void BM_OrderBookMatching(benchmark::State& state) {
