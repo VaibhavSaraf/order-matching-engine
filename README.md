@@ -1,6 +1,6 @@
 # Order Matching Engine
 
-A limit order book and matching engine written in C++20. The goal was to build something that works like the core of a real exchange - price-time priority matching, zero heap allocations during order processing, and lock-free communication between threads.
+A limit order book and matching engine written in C++20. The goal was to build something that works like the core of a real exchange - price-time priority matching, order insertion and cancel without heap allocations, and lock-free communication between threads.
 
 ## What it does
 
@@ -57,6 +57,8 @@ The main data structures were chosen to avoid the typical bottlenecks:
 - **Flat hash table** instead of `std::unordered_map` — finds an order by its ID for a cancel, without allocating memory per order
 - **Intrusive linked lists** instead of `std::deque` — the next/prev pointers live inside the Order struct itself, so the queue nodes are in the same contiguous memory block
 
+One heap allocation is left: `add_order` returns the trades in a `std::vector`, which allocates when an order matches.
+
 ### Benchmark results
 
 Ran with [Google Benchmark](https://github.com/google/benchmark), release build, `-O3`:
@@ -76,7 +78,7 @@ BM_RingBufferTwoThreads     11.1 ns  (per order)
 - **Cancel**: ~53 ns to cancel an order and add a new one. With 1M open orders, a cancel takes ~183 ns, because the order is usually not in the CPU cache
 - **Ring buffer**: 8 to 14 ns to pass an order between two threads
 
-Test machine: 8 cores @ 4 GHz, 32 KiB L1d (x4), 256 KiB L2 (x4), 8 MiB L3.
+Test machine: 4 cores / 8 threads @ 4 GHz, 32 KiB L1d (x4), 256 KiB L2 (x4), 8 MiB L3.
 
 ## Building
 
@@ -121,7 +123,7 @@ Fifteen tests covering the main edge cases:
 | Test          | Checks                                                          |
 | ------------- | --------------------------------------------------------------- |
 | Partial fill  | Buy 4 against a resting sell of 10 → trade for 4, 6 remain      |
-| FIFO priority | Two sells at same price, first one gets matched first           |
+| FIFO priority | Two buys at same price,  first one gets matched first           |
 | Zero quantity | Order with qty=0 doesn't crash anything                         |
 | Price bounds  | Price above 100K is rejected (would be an out-of-bounds access) |
 | Level sweep   | Big buy chews through multiple price levels correctly           |
@@ -140,7 +142,7 @@ Fifteen tests covering the main edge cases:
 
 ```
 include/
-  types.h          – Order, Execution structs, Side enum
+  types.h          – Order, Execution structs, Side and Action enums
   MemoryPool.h     – Object pool (template, pre-allocated)
   OrderQueue.h     – Head/tail struct for the intrusive linked list
   OrderIndex.h     – Hash table from order ID to pool index

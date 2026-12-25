@@ -34,9 +34,20 @@ Bids (buy)          |  Asks (sell)
 
 **Charlie sends: Buy 15 shares @ 50100**
 
-Charlie is willing to pay up to 50100. Alice's sell at 50000 is within that range, so she gets filled first (6 shares). Charlie still wants 9 more. If there are other sellers at 50001–50100, he'll sweep through them too. Whatever he can't fill rests in the book as a buy order.
+Charlie is willing to pay up to 50100. Alice's sell at 50000 is within that range, so she gets filled first (6 shares). Charlie still wants 9 more. If there are other sellers at 50001–50100, he'll sweep through them too. Whatever he can't fill rests in the book as a buy order. Here there are none, so 9 shares rest:
+
+```
+TRADE: 6 shares @ 50000 (Alice → Charlie)
+
+Bids (buy)          |  Asks (sell)
+Charlie: 9 @ 50100  |
+```
 
 This is **price-time priority** — cheapest asks get matched first, and within the same price, the order that arrived first goes first.
+
+**Charlie sends: Cancel**
+
+Charlie changes his mind about the last 9 shares. The cancel contains only the ID of his order. The engine finds the order by that ID and removes it, and the book is empty again. The 6 shares that already traded stay traded. If the whole order had been filled before the cancel arrived, there would be nothing left to remove.
 
 ## What makes it fast
 
@@ -50,13 +61,13 @@ So instead, this engine uses:
 
 **Flat array for price levels.** `bids` and `asks` are just arrays of size 100,000, indexed by price. Looking up a price is `array[price]` — O(1), zero pointer chasing, stays in cache.
 
-**Object pool for orders.** All 1 million order slots are allocated at startup in one contiguous block. "Allocating" an order is popping an integer off a stack. "Freeing" is pushing it back. No heap involved.
+**Object pool for orders.** All 1 million order slots are allocated at startup in one contiguous block. "Allocating" an order is popping an integer off a stack. "Freeing" is pushing it back. No heap involved. Only the list of trades that a match returns still uses the heap.
 
 **Intrusive linked lists for queues.** Each order stores its own `next` and `prev` indices (pointing into the pool, not heap pointers). So the queue at each price level is a linked list where all the nodes live in the same contiguous array — much better for the CPU cache.
 
 **Hash table for order IDs.** To cancel an order, the engine has to find it by its ID. A hash table in one block of memory gives its place in the pool. The order then leaves its queue through its `next` and `prev` indices, without walking through the queue.
 
-**Lock-free ring buffers between threads.** Instead of a mutex-protected queue, the threads pass data through SPSC ring buffers using `std::atomic` with fine-grained memory ordering. The head and tail are on separate cache lines (`alignas(64)`) to avoid false sharing.
+**Lock-free ring buffers between threads.** Instead of a mutex-protected queue, the threads pass data through SPSC ring buffers using `std::atomic` with fine-grained memory ordering. The head and tail are on separate cache lines (`alignas(64)`) to avoid false sharing. Each thread also remembers the last position it saw of the other thread, and looks again only when the buffer seems full or empty.
 
 ## The three threads
 
@@ -64,7 +75,7 @@ The engine runs as a pipeline:
 
 **Thread 1 — TCP Gateway.** Opens a socket on port 8080. When a client connects, it reads the raw bytes of an Order struct off the wire and pushes it into a ring buffer. There's no JSON parsing or serialization — just `read(fd, &order, sizeof(order))`. It's meant for localhost testing, not production networking.
 
-**Thread 2 — Matching Engine.** Pulls orders out of the ring buffer in a tight loop. For each one, calls `add_order()` which does the matching/resting logic. Any resulting trades get pushed into a second ring buffer.
+**Thread 2 — Matching Engine.** Pulls orders out of the ring buffer in a tight loop. For each one, calls `add_order()`, which does the matching/resting logic, or `cancel_order()`. Any resulting trades get pushed into a second ring buffer.
 
 **Thread 3 — Market Data.** Pulls executions from the second ring buffer and prints them. In a real system this would publish to subscribers, but stdout is fine for a demo.
 

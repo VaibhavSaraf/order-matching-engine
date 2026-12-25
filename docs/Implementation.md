@@ -126,7 +126,7 @@ Two core structs and two enums.
 
 ## Memory pool (`MemoryPool.h`)
 
-This is a simple object pool. At startup it allocates a `std::vector` of 1M `Order` objects and builds a free-list (just a stack of indices). When the engine needs to store a new order, it pops an index off the stack — O(1). When an order gets fully filled, the index goes back on the stack — also O(1).
+This is a simple object pool. At startup it allocates a `std::vector` of 1M `Order` objects and builds a free-list (just a stack of indices). When the engine needs to store a new order, it pops an index off the stack — O(1). When an order gets fully filled or canceled, the index goes back on the stack — also O(1).
 
 The point is to avoid `new`/`delete` during order processing. Heap allocation can cost hundreds of nanoseconds because of lock contention in the allocator and memory fragmentation. With the pool, "allocation" is literally just decrementing a counter.
 
@@ -178,14 +178,16 @@ while order still has quantity AND best_ask_price <= order.price:
     subtract fill_qty from both
     record the execution
     if resting order is fully filled:
-        pop it from the queue, return memory to pool
+        remove it from the queue and the index, return memory to pool
     if price level is now empty:
         increment best_ask_price
 ```
 
 For sells it's the mirror image (checking against bids, decrementing best_bid_price).
 
-If there's leftover quantity, the order gets a slot from the pool and is pushed onto the appropriate queue at its price level.
+If there's leftover quantity, the order gets a slot from the pool and is pushed onto the appropriate queue at its price level. Its ID goes into the `OrderIndex`.
+
+The trades are returned in a `std::vector`. It allocates memory only when there is a trade: once for one trade, and 4 times for a sweep of 5 orders, because the vector grows.
 
 ### `cancel_order()`
 
