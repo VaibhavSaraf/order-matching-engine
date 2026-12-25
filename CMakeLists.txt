@@ -39,5 +39,5 @@ add_executable(engine_benchmark src/benchmark.cpp src/OrderBook.cpp)
 target_link_libraries(engine_benchmark benchmark::benchmark Threads::Threads)
 
 # 4. Unit Tests
-add_executable(engine_test src/test.cpp src/OrderBook.cpp)
+add_executable(engine_test src/test.cpp src/OrderBook.cpp src/TCPServer.cpp)
 target_link_libraries(engine_test gtest_main Threads::Threads)

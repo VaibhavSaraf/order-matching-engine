@@ -72,7 +72,7 @@ classDiagram
         -int server_fd
         -int port
         -RingBuffer~Order, 1024~& order_queue
-        -bool running
+        -atomic~bool~ stop_requested
         +TCPServer(int port, RingBuffer&)
         +void start()
         +void stop()
@@ -220,6 +220,8 @@ store (tail + 1) % Size as new tail (release)
 Straightforward POSIX socket server. Constructor creates the socket and binds to the port. `start()` calls `listen()` and enters an accept loop.
 
 When a client connects, the server reads exactly `sizeof(Order)` bytes directly into a stack-allocated `Order` struct — no JSON, no protobuf, just raw binary I/O. The order gets pushed into the ring buffer and the connection is closed.
+
+`stop()` can be called from another thread. It sets an atomic flag and calls `shutdown()` on the socket, which wakes up a blocked `accept()`. The destructor closes the socket.
 
 This is obviously not production-grade networking (no connection pooling, no non-blocking I/O, one order per connection). It's meant to be a simple way to feed orders into the engine from the outside, not a real gateway.
 

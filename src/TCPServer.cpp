@@ -7,7 +7,7 @@
 namespace exchange {
 
     TCPServer::TCPServer(int port, RingBuffer<Order, 1024>& queue) 
-        : port(port), order_queue(queue), running(false) {
+        : port(port), order_queue(queue) {
         
         // 1. Request a socket file descriptor from the OS kernel (IPv4, TCP)
         server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -31,11 +31,13 @@ namespace exchange {
 
     TCPServer::~TCPServer() {
         stop();
+        close(server_fd);
     }
 
     void TCPServer::stop() {
-        running = false;
-        close(server_fd);
+        stop_requested = true;
+        // Wakes up a blocked accept(), which close() does not do on Linux
+        shutdown(server_fd, SHUT_RDWR);
     }
 
     void TCPServer::start() {
@@ -45,10 +47,9 @@ namespace exchange {
             exit(EXIT_FAILURE);
         }
 
-        running = true;
         std::cout << "[Gateway Thread] TCP Server listening on port " << port << "..." << std::endl;
 
-        while (running) {
+        while (!stop_requested) {
             struct sockaddr_in client_address;
             socklen_t addrlen = sizeof(client_address);
             
@@ -63,7 +64,7 @@ namespace exchange {
             
             if (bytes_read == sizeof(Order)) {
                 // Instantly push to the lock-free queue for the matching engine
-                while (!order_queue.push(incoming_order) && running) {
+                while (!order_queue.push(incoming_order) && !stop_requested) {
                     // Spin if queue is full
                 }
             }

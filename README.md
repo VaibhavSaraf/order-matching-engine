@@ -107,7 +107,7 @@ Run tests:
 
 ## Tests
 
-Seven tests covering the main edge cases:
+Eight tests covering the main edge cases:
 
 | Test          | Checks                                                          |
 | ------------- | --------------------------------------------------------------- |
@@ -118,6 +118,7 @@ Seven tests covering the main edge cases:
 | Level sweep   | Big buy chews through multiple price levels correctly           |
 | Buffer limits | Ring buffer reports full and empty correctly after wrapping     |
 | Buffer order  | 200K items pass between two threads, none lost or reordered     |
+| Server stop   | `stop()` ends the accept loop, before, during or after `listen` |
 
 ## Project layout
 

@@ -2,6 +2,11 @@
 #include "types.h"
 #include "OrderBook.h"
 #include "RingBuffer.h"
+#include "TCPServer.h"
+#include <chrono>
+#include <cstdlib>
+#include <future>
+#include <iostream>
 #include <thread>
 
 // Test 1: Verify a partial fill works correctly
@@ -116,4 +121,26 @@ TEST(RingBufferTest, KeepsOrderBetweenThreads) {
     producer.join();
 
     EXPECT_EQ(wrong_count, 0);
+}
+
+// Test 8: Stopping the Server
+// stop() must end start(), whether it is called before, during or after listen().
+TEST(TCPServerTest, StopEndsStart) {
+    for (int delay_ms : {0, 0, 0, 100}) {
+        exchange::RingBuffer<exchange::Order, 1024> queue;
+        exchange::TCPServer server(0, queue); // Port 0: the OS picks a free one
+        std::promise<void> ended;
+        std::thread gateway([&]() {
+            server.start();
+            ended.set_value();
+        });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        server.stop();
+        if (ended.get_future().wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+            std::cerr << "start() still runs after stop()" << std::endl;
+            std::abort(); // The blocked thread cannot be joined
+        }
+        gateway.join();
+    }
 }
